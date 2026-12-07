@@ -792,6 +792,8 @@ const NOTE_RELEASE = 0.070;
 const PIANO_REFERENCE_NOTES = [60, 63, 60, 64];
 const NOTE_PAUSE = 0.12;
 const INTERVAL_PAUSE = 0.24;
+const AUDIO_START_TIMEOUT = 3000;
+const AUDIO_FINISH_GRACE = 1000;
 const NOTES = ["C", "C♯", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B♭", "B"];
 const LETTERS = ["C", "D", "E", "F", "G", "A", "B"];
 const NATURALS = [0, 2, 4, 5, 7, 9, 11];
@@ -803,7 +805,7 @@ const ICON_PATH = {
 let audioContext;
 let currentSound = null;
 const pianoSamples = JSON.parse($("steinway-piano-samples").textContent);
-const pianoBuffers = new Map();
+let pianoBuffers = new Map();
 let pianoLevel;
 
 function notice(message = "") {
@@ -832,25 +834,50 @@ function stopSound() {
   if (!currentSound) return;
   const sound = currentSound;
   currentSound = null;
+  clearTimeout(sound.timeout);
   sound.candidateTimers?.forEach(timer => clearTimeout(timer));
   sound.bus?.disconnect();
   sound.sources.forEach(source => source.stop());
 }
 
+function resetAudio() {
+  stopSound();
+  const context = audioContext;
+  audioContext = null;
+  pianoBuffers = new Map();
+  if (context && context.state !== "closed") context.close().catch(() => {});
+}
+
+function interruptAudio() {
+  if (!audioContext && !currentSound) return;
+  const interrupted = currentSound && !document.hidden;
+  resetAudio();
+  if (interrupted) notice("音频已中断，请再点一次播放。");
+  renderPlayback();
+}
+
+function playbackFailed(sound) {
+  if (currentSound !== sound) return;
+  resetAudio();
+  notice("音频未能播放，请再点一次重试。");
+  renderPlayback();
+}
+
 async function loadPianoNote(context, pitch) {
   // The source records every other semitone. Fill the gaps from the lower recording.
   const sourcePitch = pitch - pitch % 2;
-  if (!pianoBuffers.has(sourcePitch)) {
+  const buffers = pianoBuffers;
+  if (!buffers.has(sourcePitch)) {
     const sample = pianoSamples[sourcePitch];
     if (!sample) throw new Error("No Steinway B recording for MIDI note " + pitch);
     const bytes = Uint8Array.from(atob(sample), byte => byte.charCodeAt(0));
     const decoded = context.decodeAudioData(bytes.buffer).catch(error => {
-      pianoBuffers.delete(sourcePitch);
+      buffers.delete(sourcePitch);
       throw error;
     });
-    pianoBuffers.set(sourcePitch, decoded);
+    buffers.set(sourcePitch, decoded);
   }
-  const buffer = await pianoBuffers.get(sourcePitch);
+  const buffer = await buffers.get(sourcePitch);
   const rate = 2 ** ((pitch - sourcePitch) / 12);
   return { buffer, rate };
 }
@@ -911,25 +938,37 @@ async function play(label, intervals, complete = () => {}, trackCandidates = fal
   const sound = { label, loading: true, sources: [] };
   currentSound = sound;
   renderPlayback();
+  sound.timeout = setTimeout(() => playbackFailed(sound), AUDIO_START_TIMEOUT);
   try {
     const Context = window.AudioContext || window.webkitAudioContext;
     if (!Context) throw new Error("Web Audio unavailable");
-    audioContext ??= new Context();
-    if (audioContext.state !== "running") await audioContext.resume();
+    if (!audioContext) {
+      const context = new Context();
+      audioContext = context;
+      context.addEventListener("statechange", () => {
+        if (audioContext !== context) return;
+        const state = context.state;
+        if (state === "interrupted" || state === "closed" ||
+            (state === "suspended" && currentSound && !currentSound.loading)) interruptAudio();
+      });
+    }
+    const context = audioContext;
+    if (context.state !== "running") await context.resume();
     if (currentSound !== sound) return;
-    if (audioContext.state !== "running") throw new Error("Audio could not start");
+    if (context.state !== "running") throw new Error("Audio could not start");
     const notes = intervals.map(({ root, kind, direction }) => [root, root + noteSign(direction) * DISTANCES[kind]]);
     const reference = pianoLevel == null ? PIANO_REFERENCE_NOTES : [];
     const pitches = [...new Set([...notes.flat(), ...reference])];
-    const samples = await Promise.all(pitches.map(pitch => loadPianoNote(audioContext, pitch)));
+    const samples = await Promise.all(pitches.map(pitch => loadPianoNote(context, pitch)));
     if (currentSound !== sound) return;
+    if (context.state !== "running") throw new Error("Audio was interrupted while loading");
     const buffers = new Map(pitches.map((pitch, index) => [pitch, samples[index]]));
     pianoLevel ??= matchPianoLevel(PIANO_REFERENCE_NOTES.map(pitch => buffers.get(pitch)));
-    const bus = audioContext.createGain();
-    bus.connect(audioContext.destination);
+    const bus = context.createGain();
+    bus.connect(context.destination);
     Object.assign(sound, { bus, loading: false });
     const leadIn = 0.045;
-    const start = audioContext.currentTime + leadIn;
+    const start = context.currentTime + leadIn;
     const secondNoteOffset = NOTE_DURATION + NOTE_PAUSE;
     const intervalStep = secondNoteOffset + NOTE_DURATION + INTERVAL_PAUSE;
     const finish = () => {
@@ -940,8 +979,8 @@ async function play(label, intervals, complete = () => {}, trackCandidates = fal
     };
     notes.forEach(([first, second], index) => {
       const at = start + index * intervalStep;
-      schedulePianoNote(audioContext, sound, buffers.get(first), pianoLevel, at);
-      schedulePianoNote(audioContext, sound, buffers.get(second), pianoLevel, at + secondNoteOffset,
+      schedulePianoNote(context, sound, buffers.get(first), pianoLevel, at);
+      schedulePianoNote(context, sound, buffers.get(second), pianoLevel, at + secondNoteOffset,
         index === notes.length - 1 ? finish : undefined);
     });
     if (trackCandidates) {
@@ -953,12 +992,12 @@ async function play(label, intervals, complete = () => {}, trackCandidates = fal
         }
       }, Math.ceil((leadIn + (index + 1) * intervalStep) * 1000)));
     }
+    clearTimeout(sound.timeout);
+    const duration = leadIn + notes.length * intervalStep - INTERVAL_PAUSE;
+    sound.timeout = setTimeout(() => playbackFailed(sound), Math.ceil(duration * 1000) + AUDIO_FINISH_GRACE);
     renderPlayback();
   } catch {
-    if (currentSound !== sound) return;
-    stopSound();
-    notice("钢琴音频未能播放。请点一次重试，或在浏览器里打开原型。");
-    renderPlayback();
+    playbackFailed(sound);
   }
 }
 
@@ -1761,10 +1800,10 @@ window.addEventListener("popstate", event => {
   model.freeStage = saved?.demo === !!model.demo ? (saved.freeStage ?? null) : null;
   navigate(saved?.demo === !!model.demo && SCREENS[saved.screen] ? saved.screen : "home", { addHistory: false });
 });
+window.addEventListener("pagehide", interruptAudio);
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
-    stopSound();
-    renderPlayback();
+    interruptAudio();
   } else {
     openReviews(model.profile, Date.now());
     persist();
