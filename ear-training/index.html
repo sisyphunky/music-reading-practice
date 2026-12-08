@@ -101,7 +101,6 @@
   .player .button { min-height: 44px; min-width: 7em; }
   .answers { margin-top: 16px; }
   .answers h2 { margin-bottom: 8px; }
-  .choice-pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 9px; }
   .choice {
     min-width: 0;
     display: flex;
@@ -196,19 +195,6 @@
   .compare-actions .button { min-height: 44px; }
   .utility { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
   .utility .button { color: var(--blue); }
-  .probe { margin-top: 4px; }
-  .probe summary {
-    display: list-item;
-    align-content: center;
-    min-height: 44px;
-    padding-inline: 2px;
-    color: var(--blue);
-    cursor: pointer;
-    font-size: .875rem;
-  }
-  .probe-panel { border: 1px solid var(--rule); border-radius: 3px; padding: 11px; background: var(--page); }
-  .probe-panel .button { width: 100%; margin-bottom: 8px; }
-  .probe .choice { min-height: 44px; }
   .notice { font-size: .875rem; color: var(--red); margin-block: 7px; }
   .preview-banner { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 3px; color: var(--muted); font-size: .8125rem; margin-top: 5px; }
   dialog { width: min(calc(100% - 32px), 400px); max-height: 85dvh; padding: 16px; border: 1px solid var(--rule); border-radius: 10px; background: var(--page); color: var(--ink); box-shadow: 0 14px 44px #332b1e26; }
@@ -412,19 +398,6 @@
             <summary id="score-book-label">本题总谱</summary>
             <div class="score-sheet" id="score-sheet"></div>
           </details>
-          <details class="probe" id="probe">
-            <summary>用当前两项做一道 X 自测</summary>
-            <div class="probe-panel">
-              <button class="button" id="probe-play" type="button"></button>
-              <div class="choice-pair">
-                <button class="choice" data-probe="a" type="button"><span>更像 A</span><small aria-hidden="true"></small></button>
-                <button class="choice" data-probe="b" type="button"><span>更像 B</span><small aria-hidden="true"></small></button>
-              </div>
-            </div>
-            <div class="feedback" id="comparison-feedback" role="status" hidden>
-              <h2 id="comparison-feedback-title"></h2>
-            </div>
-          </details>
         </section>
       </div>
       <div class="actions" id="question-actions" hidden>
@@ -598,7 +571,7 @@ const isoDate = at => at ? new Intl.DateTimeFormat("zh-CN", { month: "numeric", 
 const newProfile = () => ({ stage: 0, done: [], history: [], due: [], seenAt: 0, serial: 0, run: null, freeRuns: {}, lastRun: null });
 const newRun = (profile, stage = profile.stage, mode = null) => ({
   id: ++profile.serial, stage, first: profile.history.length, question: null, response: null,
-  heard: false, plays: 0, probe: null, advancedTo: null, completed: false, mode
+  heard: false, plays: 0, advancedTo: null, completed: false, mode
 });
 
 function roundAttempts(profile, round) {
@@ -774,7 +747,6 @@ const profile = () => model.demo || model.profile;
 const run = () => model.freeStage === null ? profile().run : profile().freeRuns[model.freeStage];
 const recordShown = () => model.screen === "review" ? profile().history[model.historyIndex] : run()?.response;
 const canAnswer = () => !!(run()?.heard && !run().response && (!currentSound || currentSound.label === "question"));
-const probeButtons = [...document.querySelectorAll("[data-probe]")];
 
 function persist({ touch = true } = {}) {
   if (model.demo) return;
@@ -1022,28 +994,61 @@ function svgPart(tag, attributes) {
   return node;
 }
 
-function renderStaff(staff, notes, range) {
-  const key = notes.map(note => note.name).join(" ") + "|" + range.map(note => note.step).join(",");
-  if (staff.dataset.notes === key) return;
-  staff.dataset.notes = key;
-  const top = Math.min(-7, ...range.map(note => 40 - (note.step - 30) * 4 - 26));
-  const bottom = Math.max(64, ...range.map(note => 40 - (note.step - 30) * 4 + 12));
-  staff.setAttribute("viewBox", "0 " + top + " 120 " + (bottom - top));
-  const lines = svgPart("g", { stroke: "currentColor", opacity: ".65" });
-  const staffY = step => 40 - (step - 30) * 4;
-  const horizontal = (x1, x2, y) => svgPart("line", { x1, x2, y1: y, y2: y });
-  for (let y = 8; y <= 40; y += 8) lines.append(horizontal(2, 118, y));
-  const clef = svgPart("path", {
+// The bottom lines of the treble and bass staves are E4 and G2.
+const STAFF_BOTTOM_STEPS = { treble: 30, bass: 18 };
+
+function staffPosition(step, bottomStep) {
+  return 40 - (step - bottomStep) * 4;
+}
+
+function comparisonStaff(range) {
+  const ledgerCount = bottom => range.reduce((count, { step }) =>
+    count + Math.floor(Math.max(bottom - step, step - bottom - 8, 0) / 2), 0);
+  const { treble, bass } = STAFF_BOTTOM_STEPS;
+  const clef = ledgerCount(bass) < ledgerCount(treble) ? "bass" : "treble";
+  const bottomStep = STAFF_BOTTOM_STEPS[clef];
+  const positions = range.map(note => staffPosition(note.step, bottomStep));
+  const top = Math.min(-7, Math.min(...positions) - 26);
+  const bottom = Math.max(64, Math.max(...positions) + 12);
+  return { clef, bottomStep, viewBox: "0 " + top + " 120 " + (bottom - top) };
+}
+
+function staffClef(clef) {
+  if (clef === "bass") {
+    // The two dots straddle the F3 line at y = 16.
+    const symbol = svgPart("g", { fill: "currentColor" });
+    symbol.append(
+      svgPart("path", { d: "M7 16C7 11 11 8 15.5 9C24 11 23 23 10 32",
+        fill: "none", stroke: "currentColor", "stroke-width": 2.6, "stroke-linecap": "round" }),
+      svgPart("circle", { cx: 7, cy: 16, r: 2.65 }),
+      svgPart("circle", { cx: 26, cy: 12, r: 1.5 }),
+      svgPart("circle", { cx: 26, cy: 20, r: 1.5 })
+    );
+    return symbol;
+  }
+  return svgPart("path", {
     d: "M3.5 62C3.2 40 1.6 0 2-18 2.4-27 10-27 9.4-16 8.6-6-11 6-10.5 28-10 41-2 48 5 47 13 46 15.5 35 8.5 31 2.5 28-4 31.5-3 37-2.2 41 3.2 41.5 4.2 38M3.5 62C4 69-1.5 71-5 67",
     transform: "translate(15 8) scale(.5)", fill: "none", stroke: "currentColor",
     "stroke-width": 3.3, "stroke-linecap": "round"
   });
+}
+
+function renderStaff(staff, notes, { clef, bottomStep, viewBox }) {
+  const key = clef + "|" + viewBox + "|" + notes.map(note => note.name).join(" ");
+  if (staff.dataset.notes === key) return;
+  staff.dataset.notes = key;
+  staff.dataset.clef = clef;
+  staff.setAttribute("viewBox", viewBox);
+  const lines = svgPart("g", { stroke: "currentColor", opacity: ".65" });
+  const staffY = step => staffPosition(step, bottomStep);
+  const horizontal = (x1, x2, y) => svgPart("line", { x1, x2, y1: y, y2: y });
+  for (let y = 8; y <= 40; y += 8) lines.append(horizontal(2, 118, y));
   const marks = svgPart("g", { fill: "currentColor" });
   notes.forEach((note, index) => {
     const x = index === 0 ? 51 : 94;
     const y = staffY(note.step);
-    for (let step = 28; step >= note.step; step -= 2) lines.append(horizontal(x - 8, x + 8, staffY(step)));
-    for (let step = 40; step <= note.step; step += 2) lines.append(horizontal(x - 8, x + 8, staffY(step)));
+    for (let step = bottomStep - 2; step >= note.step; step -= 2) lines.append(horizontal(x - 8, x + 8, staffY(step)));
+    for (let step = bottomStep + 10; step <= note.step; step += 2) lines.append(horizontal(x - 8, x + 8, staffY(step)));
     if (note.accidental && !(index === 1 && notes[0].name === note.name)) {
       const symbol = svgPart("text", { x: x - 7, y: y + 4, "font-size": 14, "text-anchor": "end" });
       symbol.textContent = note.accidental;
@@ -1055,7 +1060,7 @@ function renderStaff(staff, notes, range) {
       svgPart("line", { x1: stemX, x2: stemX, y1: y, y2: y + (y < 24 ? 21 : -21), stroke: "currentColor", "stroke-width": 1.25 })
     );
   });
-  staff.replaceChildren(lines, clef, marks);
+  staff.replaceChildren(lines, staffClef(clef), marks);
 }
 
 
@@ -1171,9 +1176,8 @@ function chooseStage(stage) {
 function assignQuestion() {
   const active = run();
   Object.assign(active, {
-    question: chooseQuestion(profile(), active), response: null, heard: false, plays: 0, probe: null, contrastKind: null
+    question: chooseQuestion(profile(), active), response: null, heard: false, plays: 0, contrastKind: null
   });
-  $("probe").open = false;
   persist();
 }
 
@@ -1277,34 +1281,11 @@ function playCandidate(kind) {
       model.reviewContrast = { record, kind };
     } else {
       run().contrastKind = kind;
-      run().probe = null;
       persist({ touch: false });
     }
     updateComparison(record);
   }
   play("candidate-" + kind, contrastSounds(record, [kind]), undefined, true);
-}
-
-function listenProbe() {
-  const active = run();
-  if (!active?.response) return;
-  active.probe ??= { target: pick(comparisonKinds(active.response)), heard: false, answer: null };
-  const probe = active.probe;
-  play("x", contrastSounds(active.response, [probe.target]), () => {
-    probe.heard = true;
-    persist();
-    if (!probe.answer) speak("X 播放完成，请选择 A 或 B。");
-  });
-}
-
-function answerProbe(index) {
-  const active = run();
-  const probe = active?.probe;
-  if (!active?.response || !probe?.heard || probe.answer || currentSound) return;
-  probe.answer = comparisonKinds(active.response)[index];
-  persist();
-  renderPlayback();
-  $("comparison-feedback-title").focus({ preventScroll: true });
 }
 
 function setAnswers(choices) {
@@ -1346,7 +1327,7 @@ function renderPlayback() {
   if (record) {
     const count = record.choices.length;
     const pair = comparisonKinds(record);
-    const label = count === 2 ? "连听 A–B–A–B" : "重点对比 " + pair.map(kind => SYMBOLS[kind]).join(" ↔ ");
+    const label = (count === 2 ? "连听 " : "重点对比 ") + pair.map(kind => SYMBOLS[kind]).join(" ↔ ");
     setIconButton("sequence", active === "sequence" ? "停止对比" : label, active === "sequence" ? "stop" : "repeat");
     setIconButton("listen-all", active === "listen-all" ? "停止连听" : "连听 " + count + " 项",
       active === "listen-all" ? "stop" : "play");
@@ -1359,7 +1340,6 @@ function renderPlayback() {
   if (model.screen !== "practice" || !run()) return;
   const question = run();
   const response = question.response;
-  const probe = question.probe;
   $("player").classList.toggle("playing", active === "question" && !currentSound.loading);
   $("audio-state").textContent = active === "question" ? (currentSound.loading ? "准备音频…" : "播放中") :
     question.heard ? "已试听" : "待播放";
@@ -1370,21 +1350,9 @@ function renderPlayback() {
     paintChoice(button, button.dataset.answer, response?.kind, response?.answer, enabled));
   $("uncertain").disabled = !enabled;
   $("uncertain").setAttribute("aria-pressed", String(response?.answer === "unsure"));
-  setIconButton("probe-play", active === "x" ? "停止" : probe?.heard ? "重听 X" : "播放 X", active === "x" ? "stop" : "play");
-  if (response) {
-    const kinds = comparisonKinds(response);
-    probeButtons.forEach((button, index) =>
-      paintChoice(button, kinds[index], probe?.target, probe?.answer, !!(probe?.heard && !probe.answer && !active)));
-  }
-  $("comparison-feedback").hidden = !probe?.answer;
-  if (probe?.answer) {
-    const correct = probe.answer === probe.target;
-    $("comparison-feedback").dataset.tone = correct ? "correct" : "miss";
-    $("comparison-feedback-title").textContent = (correct ? "答对了，X 是 " : "X 是 ") + intervalName(probe.target);
-  }
 }
 
-const comparisonView = { record: null, cards: [], keys: [], measures: [], notes: new Map(), range: [] };
+const comparisonView = { record: null, cards: [], keys: [], measures: [], notes: new Map(), staff: null };
 
 function candidateRole(record, kind) {
   return kind === record.kind ? "题目音程" : record.answer === kind ? "你选的音程" : "另一候选";
@@ -1417,17 +1385,15 @@ function updateComparison(record) {
     card.kind = kinds[index];
     const role = candidateRole(record, card.kind);
     const at = pair.indexOf(card.kind);
-    const letter = ["A", "B"][at];
     const notes = comparisonView.notes.get(card.kind);
     const names = notes.map(note => note.name).join(" → ");
-    card.role.textContent = letter ? letter + " · " + role : role;
+    card.role.textContent = role;
     card.name.textContent = intervalName(card.kind);
     card.detail.textContent = names + " · " + DISTANCES[card.kind] + " 半音";
     card.button.toggleAttribute("data-answer-kind", card.kind === record.kind);
     card.button.toggleAttribute("data-focused", at !== -1);
-    card.button.setAttribute("aria-label", "播放" + intervalName(card.kind) + "，" + role +
-      (letter ? "，对比 " + letter : "") + "，" + names);
-    renderStaff(card.staff, notes, comparisonView.range);
+    card.button.setAttribute("aria-label", "播放" + intervalName(card.kind) + "，" + role + "，" + names);
+    renderStaff(card.staff, notes, comparisonView.staff);
   });
   for (const { kind, button } of [...comparisonView.keys, ...comparisonView.measures]) {
     const reference = kind === record.kind;
@@ -1443,7 +1409,7 @@ function renderTotalScore() {
   if (!$("score-book").open || !record || comparisonView.measures.length) return;
   comparisonView.measures = record.choices.map(kind => {
     const staff = svgPart("svg", { class: "staff", "aria-hidden": "true" });
-    renderStaff(staff, comparisonView.notes.get(kind), comparisonView.range);
+    renderStaff(staff, comparisonView.notes.get(kind), comparisonView.staff);
     const button = newButton("", "score-measure", () => playCandidate(kind));
     button.append(node("span", { textContent: intervalName(kind) }), staff);
     return { kind, button };
@@ -1457,7 +1423,6 @@ function renderComparison(record, target) {
   const section = $("comparison");
   if (section.parentNode !== $(target)) $(target).append(section);
   section.hidden = !record;
-  $("probe").hidden = target === "review-slot";
   if (!record) {
     comparisonView.record = null;
     return;
@@ -1468,7 +1433,7 @@ function renderComparison(record, target) {
     comparisonView.record = record;
     comparisonView.notes = new Map(contrastSounds(record, record.choices).map(({ kind, root, direction }) =>
       [kind, intervalNotes(root, kind, direction)]));
-    comparisonView.range = [...comparisonView.notes.values()].flat();
+    comparisonView.staff = comparisonStaff([...comparisonView.notes.values()].flat());
     comparisonView.cards = Array.from({ length: compact ? 2 : count }, comparisonCard);
     comparisonView.keys = compact ? record.choices.map(candidateKey) : [];
     comparisonView.measures = [];
@@ -1733,7 +1698,6 @@ function beginPreview(scenario) {
   model.statsFilter = "all";
   model.freeStage = null;
   model.demo = previewProfile(scenario);
-  $("probe").open = false;
   navigate(scenario === "stats" ? "stats" : scenario === "advance" ? "result" : "practice");
 }
 
@@ -1773,8 +1737,6 @@ $("replay").addEventListener("click", () => play("original", [recordShown()]));
 $("sequence").addEventListener("click", () => playComparison("sequence"));
 $("listen-all").addEventListener("click", () => playComparison("listen-all"));
 $("score-book").addEventListener("toggle", renderTotalScore);
-$("probe-play").addEventListener("click", listenProbe);
-probeButtons.forEach((button, index) => button.addEventListener("click", () => answerProbe(index)));
 $("preview-open").addEventListener("click", () => {
   stopSound();
   renderPlayback();
